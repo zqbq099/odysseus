@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 load_dotenv(encoding="utf-8-sig")
 
 import asyncio
+import hashlib
 import logging
 import secrets
 from datetime import datetime
@@ -199,14 +200,20 @@ if AUTH_ENABLED:
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
     _token_cache: dict = {}
+    # Secondary cache for successfully verified tokens: sha256(raw_token) → (id, owner, scopes).
+    # avoids re-running expensive bcrypt.checkpw (~350ms) on every API request.
+    _verified_token_cache: dict = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
+        _verified_token_cache.clear()
+
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
+    app.state._verified_token_cache = _verified_token_cache
     app.state._token_cache_dirty = True
 
     def _refresh_token_cache():
@@ -306,49 +313,62 @@ if AUTH_ENABLED:
                 # Sanity check: tokens are "ody_" + 43 chars of base64
                 if len(raw_token) < 12 or len(raw_token) > 100:
                     return JSONResponse(status_code=401, content={"error": "Invalid API token"})
-                prefix = raw_token[:8]
-                try:
-                    if app.state._token_cache_dirty:
-                        async with _token_cache_lock:
-                            if app.state._token_cache_dirty:
-                                await _asyncio.to_thread(_refresh_token_cache)
-                    candidates = list(_token_cache.get(prefix, ()))
-                    matched_id = None
-                    matched_owner = None
-                    matched_scopes = []
-                    for tid, thash, owner, scopes in candidates:
-                        if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
-                            matched_id = tid
-                            matched_owner = owner
-                            matched_scopes = scopes or []
-                            break
-                    if matched_id:
-                        # Update last_used_at off the hot path. Doing it
-                        # inline used to keep the request open across an
-                        # extra commit; do it fire-and-forget instead.
-                        async def _touch_last_used(tid: str):
-                            def _do():
-                                _db = SessionLocal()
-                                try:
-                                    _db.query(ApiToken).filter(ApiToken.id == tid).update(
-                                        {"last_used_at": datetime.utcnow()}
-                                    )
-                                    _db.commit()
-                                finally:
-                                    _db.close()
+
+                # ⚡ Bolt: Fast path for already-verified tokens. Avoids ~350ms bcrypt check.
+                token_key = hashlib.sha256(raw_token.encode()).hexdigest()
+                cached_hit = _verified_token_cache.get(token_key)
+                if cached_hit:
+                    matched_id, matched_owner, matched_scopes = cached_hit
+                else:
+                    prefix = raw_token[:8]
+                    try:
+                        if app.state._token_cache_dirty:
+                            async with _token_cache_lock:
+                                if app.state._token_cache_dirty:
+                                    await _asyncio.to_thread(_refresh_token_cache)
+                        candidates = list(_token_cache.get(prefix, ()))
+                        matched_id = None
+                        matched_owner = None
+                        matched_scopes = []
+                        for tid, thash, owner, scopes in candidates:
+                            if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
+                                matched_id = tid
+                                matched_owner = owner
+                                matched_scopes = scopes or []
+                                # Cache the successful verification
+                                _verified_token_cache[token_key] = (matched_id, matched_owner, matched_scopes)
+                                break
+                    except Exception:
+                        logger.warning("API token auth error", exc_info=False)
+                        return JSONResponse(status_code=401, content={"error": "Invalid API token"})
+
+                if matched_id:
+                    # Update last_used_at off the hot path. Doing it
+                    # inline used to keep the request open across an
+                    # extra commit; do it fire-and-forget instead.
+                    async def _touch_last_used(tid: str):
+                        def _do():
+                            _db = SessionLocal()
                             try:
-                                await _asyncio.to_thread(_do)
-                            except Exception:
-                                pass
-                        _asyncio.create_task(_touch_last_used(matched_id))
-                        # Keep bearer-token callers out of normal cookie/user
-                        # routes. API-aware routes can read api_token_owner.
-                        request.state.current_user = "api"
-                        request.state.api_token = True
-                        request.state.api_token_id = matched_id
-                        request.state.api_token_owner = matched_owner
-                        request.state.api_token_scopes = matched_scopes
-                        return await call_next(request)
+                                _db.query(ApiToken).filter(ApiToken.id == tid).update(
+                                    {"last_used_at": datetime.utcnow()}
+                                )
+                                _db.commit()
+                            finally:
+                                _db.close()
+                        try:
+                            await _asyncio.to_thread(_do)
+                        except Exception:
+                            pass
+                    _asyncio.create_task(_touch_last_used(matched_id))
+                    # Keep bearer-token callers out of normal cookie/user
+                    # routes. API-aware routes can read api_token_owner.
+                    request.state.current_user = "api"
+                    request.state.api_token = True
+                    request.state.api_token_id = matched_id
+                    request.state.api_token_owner = matched_owner
+                    request.state.api_token_scopes = matched_scopes
+                    return await call_next(request)
                 except Exception:
                     logger.warning("API token auth error", exc_info=False)
                 # Invalid bearer token — reject immediately

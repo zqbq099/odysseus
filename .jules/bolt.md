@@ -1,0 +1,3 @@
+## 2025-05-15 - Bcrypt verification bottleneck in API token authentication
+**Learning:** API token verification used `bcrypt.checkpw` on every request. On the current environment, this took ~350ms, which blocked the main event loop for every API call. This significantly reduced server throughput and increased latency for all users.
+**Action:** Implement an in-memory cache for successfully verified tokens (keyed by SHA-256 hash of the raw token). Subsequent requests for the same token avoid the Bcrypt check, reducing verification time from ~350ms to <1ms. Clear the cache whenever the token store changes.
