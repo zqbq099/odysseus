@@ -38,8 +38,10 @@ load_dotenv(encoding="utf-8-sig")
 import asyncio
 import logging
 import secrets
-from datetime import datetime
+import re as _re
+from datetime import datetime, timezone
 from typing import Dict
+from collections import defaultdict
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
@@ -53,7 +55,7 @@ from core.constants import (
     BASE_DIR, STATIC_DIR, SESSIONS_FILE,
     REQUEST_TIMEOUT, OPENAI_API_KEY, AUTH_FILE,
 )
-from core.database import SessionLocal, ApiToken
+from core.database import SessionLocal, ApiToken, utcnow_naive
 from core.middleware import SecurityHeadersMiddleware, is_cors_preflight
 from core.auth import AuthManager
 from core.exceptions import (
@@ -114,9 +116,6 @@ app.add_middleware(SecurityHeadersMiddleware)
 # (streaming, long-running shell exec, research) are exempt because they
 # legitimately stay open. Without this, a single hung subprocess.run or
 # missing-timeout httpx call locks up the entire server for everyone.
-import asyncio as _asyncio
-from starlette.middleware.base import BaseHTTPMiddleware as _BaseHTTPMiddleware
-from starlette.responses import JSONResponse as _JSONResponse
 
 REQUEST_HARD_TIMEOUT = float(os.getenv("REQUEST_HARD_TIMEOUT", "45"))
 _TIMEOUT_EXEMPT_PREFIXES = (
@@ -132,15 +131,15 @@ _TIMEOUT_EXEMPT_PREFIXES = (
 )
 
 
-class _RequestTimeoutMiddleware(_BaseHTTPMiddleware):
+class _RequestTimeoutMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path or ""
         if any(path.startswith(p) for p in _TIMEOUT_EXEMPT_PREFIXES):
             return await call_next(request)
         try:
-            return await _asyncio.wait_for(call_next(request), timeout=REQUEST_HARD_TIMEOUT)
-        except _asyncio.TimeoutError:
-            return _JSONResponse(
+            return await asyncio.wait_for(call_next(request), timeout=REQUEST_HARD_TIMEOUT)
+        except asyncio.TimeoutError:
+            return JSONResponse(
                 {"detail": f"Request exceeded {REQUEST_HARD_TIMEOUT:.0f}s timeout"},
                 status_code=504,
             )
@@ -181,7 +180,6 @@ if AUTH_ENABLED:
     # callers (Zapier, n8n, curl) can't supply a session cookie. Without
     # this exemption AuthMiddleware rejects every POST with 401 before
     # the token is ever checked.
-    import re as _re
     AUTH_EXEMPT_PATTERNS = [
         _re.compile(r"^/api/tasks/[^/]+/webhook/[^/]+/?$"),
     ]
@@ -199,7 +197,7 @@ if AUTH_ENABLED:
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
     _token_cache: dict = {}
-    _token_cache_lock = _asyncio.Lock()
+    _token_cache_lock = asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
@@ -211,7 +209,6 @@ if AUTH_ENABLED:
 
     def _refresh_token_cache():
         """Rebuild the prefix→[(id,hash)] map from the DB."""
-        from collections import defaultdict
         new_map = defaultdict(list)
         db = SessionLocal()
         try:
@@ -311,7 +308,7 @@ if AUTH_ENABLED:
                     if app.state._token_cache_dirty:
                         async with _token_cache_lock:
                             if app.state._token_cache_dirty:
-                                await _asyncio.to_thread(_refresh_token_cache)
+                                await asyncio.to_thread(_refresh_token_cache)
                     candidates = list(_token_cache.get(prefix, ()))
                     matched_id = None
                     matched_owner = None
@@ -331,16 +328,16 @@ if AUTH_ENABLED:
                                 _db = SessionLocal()
                                 try:
                                     _db.query(ApiToken).filter(ApiToken.id == tid).update(
-                                        {"last_used_at": datetime.utcnow()}
+                                        {"last_used_at": utcnow_naive()}
                                     )
                                     _db.commit()
                                 finally:
                                     _db.close()
                             try:
-                                await _asyncio.to_thread(_do)
+                                await asyncio.to_thread(_do)
                             except Exception:
                                 pass
-                        _asyncio.create_task(_touch_last_used(matched_id))
+                        asyncio.create_task(_touch_last_used(matched_id))
                         # Keep bearer-token callers out of normal cookie/user
                         # routes. API-aware routes can read api_token_owner.
                         request.state.current_user = "api"
@@ -808,7 +805,7 @@ async def get_version():
 
 @app.get("/api/health")
 async def health_check() -> Dict[str, str]:
-    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+    return {"status": "healthy", "timestamp": utcnow_naive().isoformat()}
 
 @app.get("/api/ready")
 async def readiness_check() -> JSONResponse:
