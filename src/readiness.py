@@ -20,7 +20,7 @@ def check_readiness() -> Dict[str, object]:
     it never fails readiness, it only reports whether storage stays on this host.
     """
     from core.constants import APP_VERSION, DATA_DIR
-    from core.database import DATABASE_URL, engine
+    from core.database import DATABASE_URL, engine, utcnow_naive
     from sqlalchemy import text as sql_text
 
     checks: Dict[str, Dict[str, object]] = {}
@@ -57,5 +57,5 @@ def check_readiness() -> Dict[str, object]:
         "ready": ready,
         "version": APP_VERSION,
         "checks": checks,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utcnow_naive().isoformat(),
     }

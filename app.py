@@ -49,11 +49,12 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 # Core imports
+import hashlib as _hashlib
 from core.constants import (
     BASE_DIR, STATIC_DIR, SESSIONS_FILE,
     REQUEST_TIMEOUT, OPENAI_API_KEY, AUTH_FILE,
 )
-from core.database import SessionLocal, ApiToken
+from core.database import SessionLocal, ApiToken, utcnow_naive
 from core.middleware import SecurityHeadersMiddleware, is_cors_preflight
 from core.auth import AuthManager
 from core.exceptions import (
@@ -199,12 +200,16 @@ if AUTH_ENABLED:
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
     _token_cache: dict = {}
+    # Verification cache: SHA256(full_token) → (token_id, owner, scopes).
+    # Bypasses the slow bcrypt.checkpw on subsequent requests for the same token.
+    _verified_token_cache: dict = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
+        _verified_token_cache.clear()
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
     app.state._token_cache_dirty = True
@@ -233,6 +238,9 @@ if AUTH_ENABLED:
         "cf-connecting-ip", "cf-ray", "cf-visitor",
         "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded",
     )
+
+    # In-process internal-tool token bypass.
+    from core.middleware import INTERNAL_TOOL_HEADER, INTERNAL_TOOL_TOKEN as _ITT
 
     def _is_trusted_loopback(request: Request) -> bool:
         """True ONLY for a DIRECT loopback connection with no proxy/tunnel
@@ -269,7 +277,6 @@ if AUTH_ENABLED:
             # (no admin cookie available in that context). Restricted to
             # loopback clients + matching token to keep it locked down.
             try:
-                from core.middleware import INTERNAL_TOOL_HEADER, INTERNAL_TOOL_TOKEN as _ITT
                 _hdr = request.headers.get(INTERNAL_TOOL_HEADER)
                 if _hdr and secrets.compare_digest(_hdr, _ITT) and _is_trusted_loopback(request):
                     # Impersonation: when the agent's loopback call sets
@@ -306,23 +313,38 @@ if AUTH_ENABLED:
                 # Sanity check: tokens are "ody_" + 43 chars of base64
                 if len(raw_token) < 12 or len(raw_token) > 100:
                     return JSONResponse(status_code=401, content={"error": "Invalid API token"})
-                prefix = raw_token[:8]
-                try:
-                    if app.state._token_cache_dirty:
-                        async with _token_cache_lock:
-                            if app.state._token_cache_dirty:
-                                await _asyncio.to_thread(_refresh_token_cache)
-                    candidates = list(_token_cache.get(prefix, ()))
+
+                # Hot path: check the verified SHA256 cache to bypass bcrypt.
+                # bcrypt takes ~100ms; SHA256 takes <1ms.
+                token_hash_key = _hashlib.sha256(raw_token.encode()).hexdigest()
+                cached_meta = _verified_token_cache.get(token_hash_key)
+                if cached_meta:
+                    matched_id, matched_owner, matched_scopes = cached_meta
+                else:
+                    prefix = raw_token[:8]
                     matched_id = None
                     matched_owner = None
                     matched_scopes = []
-                    for tid, thash, owner, scopes in candidates:
-                        if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
-                            matched_id = tid
-                            matched_owner = owner
-                            matched_scopes = scopes or []
-                            break
-                    if matched_id:
+                    try:
+                        if app.state._token_cache_dirty:
+                            async with _token_cache_lock:
+                                if app.state._token_cache_dirty:
+                                    await _asyncio.to_thread(_refresh_token_cache)
+                        candidates = list(_token_cache.get(prefix, ()))
+                        for tid, thash, owner, scopes in candidates:
+                            # bcrypt is slow (intentional); only do it for candidates with matching prefix
+                            if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
+                                matched_id = tid
+                                matched_owner = owner
+                                matched_scopes = scopes or []
+                                # Cache the successful verification result
+                                _verified_token_cache[token_hash_key] = (matched_id, matched_owner, matched_scopes)
+                                break
+                    except Exception:
+                        logger.warning("API token auth error", exc_info=False)
+
+                if matched_id:
+                    try:
                         # Update last_used_at off the hot path. Doing it
                         # inline used to keep the request open across an
                         # extra commit; do it fire-and-forget instead.
@@ -330,8 +352,9 @@ if AUTH_ENABLED:
                             def _do():
                                 _db = SessionLocal()
                                 try:
+                                    # Use project-standard utcnow_naive() to avoid deprecation warnings
                                     _db.query(ApiToken).filter(ApiToken.id == tid).update(
-                                        {"last_used_at": datetime.utcnow()}
+                                        {"last_used_at": utcnow_naive()}
                                     )
                                     _db.commit()
                                 finally:
@@ -808,7 +831,7 @@ async def get_version():
 
 @app.get("/api/health")
 async def health_check() -> Dict[str, str]:
-    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+    return {"status": "healthy", "timestamp": utcnow_naive().isoformat()}
 
 @app.get("/api/ready")
 async def readiness_check() -> JSONResponse:
