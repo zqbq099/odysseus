@@ -1,6 +1,7 @@
 # app.py — slim orchestrator
 import mimetypes
 import os
+import hashlib as _hashlib
 
 
 def register_static_mime_types() -> None:
@@ -199,12 +200,14 @@ if AUTH_ENABLED:
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
     _token_cache: dict = {}
+    _verified_token_cache: dict = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
+        _verified_token_cache.clear()
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
     app.state._token_cache_dirty = True
@@ -312,16 +315,26 @@ if AUTH_ENABLED:
                         async with _token_cache_lock:
                             if app.state._token_cache_dirty:
                                 await _asyncio.to_thread(_refresh_token_cache)
-                    candidates = list(_token_cache.get(prefix, ()))
-                    matched_id = None
-                    matched_owner = None
-                    matched_scopes = []
-                    for tid, thash, owner, scopes in candidates:
-                        if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
-                            matched_id = tid
-                            matched_owner = owner
-                            matched_scopes = scopes or []
-                            break
+
+                    # Quick path: check in-memory cache of already-verified tokens.
+                    # keyed by SHA-256 hash to bypass slow bcrypt check (~100ms).
+                    sig = _hashlib.sha256(raw_token.encode()).hexdigest()
+                    if sig in _verified_token_cache:
+                        matched_id, matched_owner, matched_scopes = _verified_token_cache[sig]
+                    else:
+                        candidates = list(_token_cache.get(prefix, ()))
+                        matched_id = None
+                        matched_owner = None
+                        matched_scopes = []
+                        for tid, thash, owner, scopes in candidates:
+                            if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
+                                matched_id = tid
+                                matched_owner = owner
+                                matched_scopes = scopes or []
+                                # Store in cache for next request
+                                _verified_token_cache[sig] = (tid, matched_owner, matched_scopes)
+                                break
+
                     if matched_id:
                         # Update last_used_at off the hot path. Doing it
                         # inline used to keep the request open across an
