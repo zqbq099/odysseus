@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 load_dotenv(encoding="utf-8-sig")
 
 import asyncio
+import hashlib
 import logging
 import secrets
 from datetime import datetime
@@ -198,15 +199,24 @@ if AUTH_ENABLED:
     # checks linearly. With this cache, we hit the DB only when the cache
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
+    # In-memory token cache: prefix → list[(token_id, token_hash, owner, scopes)].
     _token_cache: dict = {}
+    # Secondary cache for successfully verified tokens: sha256(token) → (id, owner, scopes, bcrypt_hash).
+    # Bcrypt checks are intentionally slow (~100-300ms); this cache makes repeat API
+    # requests sub-millisecond. Verified by cross-checking bcrypt_hash against the DB-backed
+    # _token_cache to prevent stale/revoked tokens from persisting.
+    _verified_token_cache: dict = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
+        # Clear the verification cache whenever tokens are created/deleted/revoked.
+        _verified_token_cache.clear()
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
+    app.state._verified_token_cache = _verified_token_cache
     app.state._token_cache_dirty = True
 
     def _refresh_token_cache():
@@ -312,16 +322,40 @@ if AUTH_ENABLED:
                         async with _token_cache_lock:
                             if app.state._token_cache_dirty:
                                 await _asyncio.to_thread(_refresh_token_cache)
-                    candidates = list(_token_cache.get(prefix, ()))
+
+                    token_sha = hashlib.sha256(raw_token.encode()).hexdigest()
                     matched_id = None
                     matched_owner = None
                     matched_scopes = []
-                    for tid, thash, owner, scopes in candidates:
-                        if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
-                            matched_id = tid
-                            matched_owner = owner
-                            matched_scopes = scopes or []
-                            break
+
+                    # ⚡ PERFORMANCE: Bcrypt is slow. Check the verification cache first.
+                    if token_sha in _verified_token_cache:
+                        v_id, v_owner, v_scopes, v_hash = _verified_token_cache[token_sha]
+                        # SECURITY: Verify the token hasn't been revoked/changed by checking
+                        # if its stored hash still exists in the active token list.
+                        _still_valid = False
+                        for _, thash, _, _ in _token_cache.get(prefix, ()):
+                            if thash == v_hash:
+                                _still_valid = True
+                                break
+                        if _still_valid:
+                            matched_id, matched_owner, matched_scopes = v_id, v_owner, v_scopes
+                        else:
+                            _verified_token_cache.pop(token_sha, None)
+
+                    if not matched_id:
+                        candidates = list(_token_cache.get(prefix, ()))
+                        for tid, thash, owner, scopes in candidates:
+                            if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
+                                matched_id = tid
+                                matched_owner = owner
+                                matched_scopes = scopes or []
+                                # Cache the successful result. Bound size to 1000 to prevent memory pressure.
+                                if len(_verified_token_cache) > 1000:
+                                    _verified_token_cache.clear()
+                                _verified_token_cache[token_sha] = (matched_id, matched_owner, matched_scopes, thash)
+                                break
+
                     if matched_id:
                         # Update last_used_at off the hot path. Doing it
                         # inline used to keep the request open across an

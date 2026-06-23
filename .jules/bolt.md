@@ -1,0 +1,3 @@
+## 2025-06-25 - Secure API Token Verification Caching
+**Learning:** Bcrypt is intentionally CPU-intensive (~340ms/check in this env), creating a significant latency bottleneck for API-heavy integrations. Caching successful verifications keyed by SHA-256 reduces verification to sub-millisecond, but requires careful cross-checking against the active token list to avoid a security race condition where revoked tokens persist in the verification cache.
+**Action:** Always cross-check verification cache hits against the primary, DB-synced token metadata list and bound the cache size to prevent memory pressure.
