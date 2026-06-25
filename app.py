@@ -36,6 +36,7 @@ from dotenv import load_dotenv
 load_dotenv(encoding="utf-8-sig")
 
 import asyncio
+import hashlib as _hashlib
 import logging
 import secrets
 from datetime import datetime
@@ -199,12 +200,14 @@ if AUTH_ENABLED:
     # version bumps (token created/revoked) — see _token_cache_invalidate
     # in app.state, called by routes/api_token_routes.
     _token_cache: dict = {}
+    _verified_token_cache: Dict[str, tuple] = {}
     _token_cache_lock = _asyncio.Lock()
     _token_cache_dirty = True
 
     def _token_cache_invalidate():
         nonlocal_dict = app.state.__dict__
         nonlocal_dict["_token_cache_dirty"] = True
+        _verified_token_cache.clear()
     app.state.invalidate_token_cache = _token_cache_invalidate
     app.state._token_cache = _token_cache
     app.state._token_cache_dirty = True
@@ -312,16 +315,42 @@ if AUTH_ENABLED:
                         async with _token_cache_lock:
                             if app.state._token_cache_dirty:
                                 await _asyncio.to_thread(_refresh_token_cache)
-                    candidates = list(_token_cache.get(prefix, ()))
+
+                    # ⚡ Bolt: Use a secure in-memory verification cache to bypass slow bcrypt checks.
+                    # We key the cache by a SHA-256 hash of the token.
+                    token_hash_key = _hashlib.sha256(raw_token.encode()).hexdigest()
+                    cached_hit = _verified_token_cache.get(token_hash_key)
+
                     matched_id = None
                     matched_owner = None
                     matched_scopes = []
-                    for tid, thash, owner, scopes in candidates:
-                        if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
-                            matched_id = tid
-                            matched_owner = owner
-                            matched_scopes = scopes or []
-                            break
+
+                    candidates = list(_token_cache.get(prefix, ()))
+
+                    if cached_hit:
+                        cid, cowner, cscopes = cached_hit
+                        # Cross-check against the primary _token_cache to ensure the
+                        # token hasn't been revoked or deactivated.
+                        if any(tid == cid for tid, _, _, _ in candidates):
+                            matched_id = cid
+                            matched_owner = cowner
+                            matched_scopes = cscopes
+                        else:
+                            # Token revoked or deactivated; drop from verification cache.
+                            _verified_token_cache.pop(token_hash_key, None)
+
+                    if not matched_id:
+                        for tid, thash, owner, scopes in candidates:
+                            if _bcrypt.checkpw(raw_token.encode(), thash.encode()):
+                                matched_id = tid
+                                matched_owner = owner
+                                matched_scopes = scopes or []
+                                # Cache the successful verification.
+                                if len(_verified_token_cache) > 1000:
+                                    _verified_token_cache.clear()
+                                _verified_token_cache[token_hash_key] = (tid, owner, matched_scopes)
+                                break
+
                     if matched_id:
                         # Update last_used_at off the hot path. Doing it
                         # inline used to keep the request open across an
