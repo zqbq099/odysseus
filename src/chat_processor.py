@@ -79,6 +79,18 @@ class ChatProcessor:
             for t in toks:
                 doc_freq[t] += 1
 
+        # Pre-calculate avg_len and IDF map for query tokens to optimize BM25 scoring
+        # from O(N^2) to O(N).
+        avg_len = 1.0
+        if N > 0:
+            avg_len = max(sum(len(v) for v in mem_token_cache.values()) / N, 1.0)
+
+        idf_map = {}
+        for qt in query_tokens:
+            df = doc_freq.get(qt, 0)
+            # Pre-calculate log for all query tokens once
+            idf_map[qt] = math.log((N - df + 0.5) / (df + 0.5) + 1)
+
         def _bm25_score(query_toks, mem_id):
             """BM25-inspired score between query and a memory."""
             mem_toks = mem_token_cache.get(mem_id, set())
@@ -86,13 +98,11 @@ class ChatProcessor:
                 return 0.0
             score = 0.0
             mem_len = len(mem_toks)
-            avg_len = max(sum(len(v) for v in mem_token_cache.values()) / N, 1)
             k1, b = 1.5, 0.75
             for qt in query_toks:
                 if qt not in mem_toks:
                     continue
-                df = doc_freq.get(qt, 0)
-                idf = math.log((N - df + 0.5) / (df + 0.5) + 1)
+                idf = idf_map.get(qt, 0.0)
                 tf = 1  # binary presence (memory entries are short)
                 tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * mem_len / avg_len))
                 score += idf * tf_norm
