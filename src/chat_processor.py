@@ -69,15 +69,25 @@ class ChatProcessor:
             if not (self.memory_vector and self.memory_vector.healthy):
                 return []
 
-        # ── Build IDF from the memory corpus ──
+        # ── Build IDF and corpus stats ──
         N = len(mem_entries)
         doc_freq = Counter()  # token -> how many memories contain it
         mem_token_cache = {}  # mem_id -> set of content tokens
+        total_tokens_len = 0
         for mem in mem_entries:
             toks = set(_content_tokens(mem["text"]))
             mem_token_cache[mem["id"]] = toks
+            total_tokens_len += len(toks)
             for t in toks:
                 doc_freq[t] += 1
+
+        avg_len = max(total_tokens_len / N, 1) if N > 0 else 1
+
+        # Pre-calculate IDF for query tokens to avoid redundant math in the inner loop
+        query_token_idf = {}
+        for qt in query_tokens:
+            df = doc_freq.get(qt, 0)
+            query_token_idf[qt] = math.log((N - df + 0.5) / (df + 0.5) + 1)
 
         def _bm25_score(query_toks, mem_id):
             """BM25-inspired score between query and a memory."""
@@ -86,13 +96,11 @@ class ChatProcessor:
                 return 0.0
             score = 0.0
             mem_len = len(mem_toks)
-            avg_len = max(sum(len(v) for v in mem_token_cache.values()) / N, 1)
             k1, b = 1.5, 0.75
             for qt in query_toks:
                 if qt not in mem_toks:
                     continue
-                df = doc_freq.get(qt, 0)
-                idf = math.log((N - df + 0.5) / (df + 0.5) + 1)
+                idf = query_token_idf.get(qt, 0.0)
                 tf = 1  # binary presence (memory entries are short)
                 tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * mem_len / avg_len))
                 score += idf * tf_norm
