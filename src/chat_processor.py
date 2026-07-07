@@ -69,34 +69,30 @@ class ChatProcessor:
             if not (self.memory_vector and self.memory_vector.healthy):
                 return []
 
-        # ── Build IDF from the memory corpus ──
+        # ── Build IDF and cache tokens from the memory corpus ──
         N = len(mem_entries)
         doc_freq = Counter()  # token -> how many memories contain it
         mem_token_cache = {}  # mem_id -> set of content tokens
+        total_len = 0
         for mem in mem_entries:
             toks = set(_content_tokens(mem["text"]))
             mem_token_cache[mem["id"]] = toks
+            total_len += len(toks)
             for t in toks:
                 doc_freq[t] += 1
 
-        def _bm25_score(query_toks, mem_id):
-            """BM25-inspired score between query and a memory."""
-            mem_toks = mem_token_cache.get(mem_id, set())
-            if not mem_toks or not query_toks:
-                return 0.0
-            score = 0.0
-            mem_len = len(mem_toks)
-            avg_len = max(sum(len(v) for v in mem_token_cache.values()) / N, 1)
-            k1, b = 1.5, 0.75
-            for qt in query_toks:
-                if qt not in mem_toks:
-                    continue
-                df = doc_freq.get(qt, 0)
-                idf = math.log((N - df + 0.5) / (df + 0.5) + 1)
-                tf = 1  # binary presence (memory entries are short)
-                tf_norm = (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * mem_len / avg_len))
-                score += idf * tf_norm
-            return score
+        # BOLT OPTIMIZATION: Calculate constants outside the hot loop.
+        # Original implementation re-calculated sum(len(v)) / N for EVERY memory
+        # inside the inner query loop, making it O(N^2 * Q). Now O(N * Q).
+        avg_len = max(total_len / N, 1) if N > 0 else 1
+        k1, b = 1.5, 0.75
+
+        # Pre-calculate IDF for query tokens to avoid redundant log() calls
+        idf_map = {}
+        for qt in query_tokens:
+            df = doc_freq.get(qt, 0)
+            # Standard BM25 IDF formula; add 1 to ensure positive values
+            idf_map[qt] = math.log((N - df + 0.5) / (df + 0.5) + 1)
 
         # ── Score all candidates ──
         has_vector = self.memory_vector and self.memory_vector.healthy
@@ -113,7 +109,21 @@ class ChatProcessor:
         for mem in mem_entries:
             mid = mem["id"]
             vs = vector_scores.get(mid, 0.0)
-            kw = _bm25_score(query_tokens, mid)
+
+            # BOLT OPTIMIZATION: Inlined _bm25_score to avoid function overhead
+            # and used pre-calculated idf_map and avg_len.
+            kw = 0.0
+            mem_toks = mem_token_cache.get(mid, set())
+            if mem_toks:
+                mem_len = len(mem_toks)
+                # Part of BM25 denominator that is constant for this memory
+                denom_base = k1 * (1 - b + b * mem_len / avg_len)
+                tf_norm_num = (1 * (k1 + 1))  # tf is always 1 for short memories
+
+                for qt in query_tokens:
+                    if qt in mem_toks:
+                        tf_norm = tf_norm_num / (1 + denom_base)
+                        kw += idf_map[qt] * tf_norm
 
             # Normalize BM25 to roughly 0-1 range (cap at a reasonable max)
             kw_norm = min(kw / 6.0, 1.0) if kw > 0 else 0.0
